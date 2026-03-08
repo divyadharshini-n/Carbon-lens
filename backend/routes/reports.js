@@ -1,0 +1,660 @@
+import express from 'express';
+import PDFDocument from 'pdfkit';
+import ExcelJS from 'exceljs';
+import EmissionRecord from '../models/EmissionRecord.js';
+import Factory from '../models/Factory.js';
+import AuditTrail from '../models/AuditTrail.js';
+
+const router = express.Router();
+
+// Generate PDF report
+router.get('/pdf/:factoryId', async (req, res) => {
+  try {
+    const { factoryId } = req.params;
+    const { startDate, endDate } = req.query;
+    
+    let factory = await Factory.findOne({ factoryId });
+    if (!factory) {
+      // Use default factory info if not registered
+      factory = {
+        factoryName: 'PSG Steel Plant',
+        location: { city: 'Chennai', state: 'Tamil Nadu' }
+      };
+    }
+    
+    let query = { factoryId };
+    if (startDate || endDate) {
+      query.date = {};
+      if (startDate) query.date.$gte = new Date(startDate);
+      if (endDate) query.date.$lte = new Date(endDate);
+    }
+    
+    const records = await EmissionRecord.find(query).sort({ date: -1 });
+    
+    const doc = new PDFDocument({ margin: 50 });
+    
+    // Set response headers
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename=emission-report-${factoryId}-${Date.now()}.pdf`);
+    
+    doc.pipe(res);
+    
+    // Header
+    doc.fontSize(20).text('CarbonLens Emission Report', { align: 'center' });
+    doc.moveDown();
+    doc.fontSize(12).text(`Factory: ${factory.factoryName}`, { align: 'center' });
+    doc.text(`Location: ${factory.location.city}, ${factory.location.state}`, { align: 'center' });
+    doc.text(`Report Generated: ${new Date().toLocaleDateString('en-IN')}`, { align: 'center' });
+    doc.moveDown(2);
+    
+    // Summary
+    const totalEmissions = records.reduce((sum, r) => sum + r.emissions.total, 0);
+    const avgDaily = records.length > 0 ? totalEmissions / records.length : 0;
+    
+    doc.fontSize(14).text('Summary Statistics', { underline: true });
+    doc.moveDown();
+    doc.fontSize(10);
+    doc.text(`Total Records: ${records.length}`);
+    doc.text(`Total Emissions: ${totalEmissions.toFixed(2)} kg CO₂`);
+    doc.text(`Average Daily: ${avgDaily.toFixed(2)} kg CO₂`);
+    doc.text(`Peak Day: ${records.length > 0 ? Math.max(...records.map(r => r.emissions.total)).toFixed(2) : 0} kg CO₂`);
+    doc.moveDown(2);
+    
+    // Compliance Status
+    doc.fontSize(14).text('Compliance Overview', { underline: true });
+    doc.moveDown();
+    const compliantDays = records.filter(r => r.compliance.status === 'safe').length;
+    const warningDays = records.filter(r => r.compliance.status === 'warning').length;
+    const criticalDays = records.filter(r => r.compliance.status === 'critical').length;
+    
+    doc.fontSize(10);
+    doc.text(`✅ Compliant Days: ${compliantDays} (${records.length > 0 ? (compliantDays/records.length*100).toFixed(1) : 0}%)`);
+    doc.text(`⚠️  Warning Days: ${warningDays} (${records.length > 0 ? (warningDays/records.length*100).toFixed(1) : 0}%)`);
+    doc.text(`🚨 Critical Days: ${criticalDays} (${records.length > 0 ? (criticalDays/records.length*100).toFixed(1) : 0}%)`);
+    doc.moveDown(2);
+    
+    // Recent Records Table
+    doc.fontSize(14).text('Recent Emission Records', { underline: true });
+    doc.moveDown();
+    doc.fontSize(8);
+    
+    const tableTop = doc.y;
+    const tableLeft = 50;
+    const colWidths = [80, 70, 70, 70, 70, 60];
+    
+    // Table headers
+    doc.text('Date', tableLeft, tableTop);
+    doc.text('Total (kg)', tableLeft + colWidths[0], tableTop);
+    doc.text('Coal (kg)', tableLeft + colWidths[0] + colWidths[1], tableTop);
+    doc.text('Electricity (kg)', tableLeft + colWidths[0] + colWidths[1] + colWidths[2], tableTop);
+    doc.text('Diesel (kg)', tableLeft + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3], tableTop);
+    doc.text('Status', tableLeft + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3] + colWidths[4], tableTop);
+    
+    doc.moveDown();
+    let rowY = doc.y;
+    
+    records.slice(0, 20).forEach((record, i) => {
+      doc.text(record.date.toLocaleDateString('en-IN'), tableLeft, rowY);
+      doc.text(record.emissions.total.toFixed(0), tableLeft + colWidths[0], rowY);
+      doc.text(record.emissions.coal.toFixed(0), tableLeft + colWidths[0] + colWidths[1], rowY);
+      doc.text(record.emissions.electricity.toFixed(0), tableLeft + colWidths[0] + colWidths[1] + colWidths[2], rowY);
+      doc.text(record.emissions.diesel.toFixed(0), tableLeft + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3], rowY);
+      doc.text(record.compliance.status.toUpperCase(), tableLeft + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3] + colWidths[4], rowY);
+      rowY += 15;
+      
+      if (rowY > 700) {
+        doc.addPage();
+        rowY = 50;
+      }
+    });
+    
+    // Footer
+    doc.fontSize(8).text(
+      'This report is generated by CarbonLens - Industrial Emission Intelligence Platform | Emission factors based on BEE/MoEFCC/CEA 2023',
+      50,
+      doc.page.height - 50,
+      { align: 'center', width: doc.page.width - 100 }
+    );
+    
+    doc.end();
+    
+    // Log audit
+    await AuditTrail.log({
+      factoryId,
+      action: 'report_generated',
+      details: {
+        format: 'pdf',
+        recordCount: records.length,
+        dateRange: { startDate, endDate }
+      },
+      status: 'success'
+    });
+    
+  } catch (error) {
+    console.error('Error generating PDF:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Generate Excel report
+router.get('/excel/:factoryId', async (req, res) => {
+  try {
+    const { factoryId } = req.params;
+    const { startDate, endDate } = req.query;
+    
+    let factory = await Factory.findOne({ factoryId });
+    if (!factory) {
+      factory = {
+        factoryName: 'PSG Steel Plant',
+        location: { city: 'Chennai', state: 'Tamil Nadu' }
+      };
+    }
+    
+    let query = { factoryId };
+    if (startDate || endDate) {
+      query.date = {};
+      if (startDate) query.date.$gte = new Date(startDate);
+      if (endDate) query.date.$lte = new Date(endDate);
+    }
+    
+    const records = await EmissionRecord.find(query).sort({ date: -1 });
+    
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'CarbonLens';
+    workbook.created = new Date();
+    
+    // Summary Sheet
+    const summarySheet = workbook.addWorksheet('Summary');
+    summarySheet.columns = [
+      { header: 'Metric', key: 'metric', width: 30 },
+      { header: 'Value', key: 'value', width: 20 }
+    ];
+    
+    const totalEmissions = records.reduce((sum, r) => sum + r.emissions.total, 0);
+    
+    summarySheet.addRows([
+      { metric: 'Factory Name', value: factory.factoryName },
+      { metric: 'Location', value: `${factory.location.city}, ${factory.location.state}` },
+      { metric: 'Report Date', value: new Date().toLocaleDateString('en-IN') },
+      { metric: '', value: '' },
+      { metric: 'Total Records', value: records.length },
+      { metric: 'Total Emissions (kg CO₂)', value: totalEmissions.toFixed(2) },
+      { metric: 'Average Daily (kg CO₂)', value: (totalEmissions / records.length || 0).toFixed(2) },
+      { metric: 'Compliant Days', value: records.filter(r => r.compliance.status === 'safe').length },
+      { metric: 'Warning Days', value: records.filter(r => r.compliance.status === 'warning').length },
+      { metric: 'Critical Days', value: records.filter(r => r.compliance.status === 'critical').length }
+    ]);
+    
+    // Detailed Records Sheet
+    const detailSheet = workbook.addWorksheet('Emission Records');
+    detailSheet.columns = [
+      { header: 'Date', key: 'date', width: 12 },
+      { header: 'Total Emission (kg CO₂)', key: 'total', width: 20 },
+      { header: 'Coal (kg CO₂)', key: 'coal', width: 15 },
+      { header: 'Electricity (kg CO₂)', key: 'electricity', width: 20 },
+      { header: 'Diesel (kg CO₂)', key: 'diesel', width: 15 },
+      { header: 'Natural Gas (kg CO₂)', key: 'gas', width: 20 },
+      { header: 'Transport (kg CO₂)', key: 'transport', width: 18 },
+      { header: 'Compliance Status', key: 'status', width: 18 },
+      { header: 'Data Source', key: 'source', width: 15 }
+    ];
+    
+    records.forEach(record => {
+      detailSheet.addRow({
+        date: record.date.toLocaleDateString('en-IN'),
+        total: record.emissions.total.toFixed(2),
+        coal: record.emissions.coal.toFixed(2),
+        electricity: record.emissions.electricity.toFixed(2),
+        diesel: record.emissions.diesel.toFixed(2),
+        gas: record.emissions.naturalGas.toFixed(2),
+        transport: record.emissions.transport.toFixed(2),
+        status: record.compliance.status.toUpperCase(),
+        source: record.dataSource
+      });
+    });
+    
+    // Style headers
+    [summarySheet, detailSheet].forEach(sheet => {
+      sheet.getRow(1).font = { bold: true };
+      sheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFE0E0E0' }
+      };
+    });
+    
+    // Set response headers
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename=emission-report-${factoryId}-${Date.now()}.xlsx`);
+    
+    await workbook.xlsx.write(res);
+    res.end();
+    
+    // Log audit
+    await AuditTrail.log({
+      factoryId,
+      action: 'report_generated',
+      details: {
+        format: 'excel',
+        recordCount: records.length,
+        dateRange: { startDate, endDate }
+      },
+      status: 'success'
+    });
+    
+  } catch (error) {
+    console.error('Error generating Excel:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Generate Monthly Summary Report (PDF)
+router.get('/monthly/:factoryId', async (req, res) => {
+  try {
+    const { factoryId } = req.params;
+    const { year, month } = req.query; // year=2026, month=3 (March)
+    
+    let factory = await Factory.findOne({ factoryId });
+    if (!factory) {
+      factory = {
+        factoryName: 'PSG Steel Plant',
+        location: { city: 'Chennai', state: 'Tamil Nadu' }
+      };
+    }
+    
+    // Calculate date range for the month
+    const targetYear = parseInt(year) || new Date().getFullYear();
+    const targetMonth = parseInt(month) || new Date().getMonth() + 1;
+    const startDate = new Date(targetYear, targetMonth - 1, 1);
+    const endDate = new Date(targetYear, targetMonth, 0, 23, 59, 59);
+    
+    const records = await EmissionRecord.find({
+      factoryId,
+      date: { $gte: startDate, $lte: endDate }
+    }).sort({ date: 1 });
+    
+    const doc = new PDFDocument({ margin: 50 });
+    
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename=monthly-report-${factoryId}-${targetYear}-${targetMonth}.pdf`);
+    
+    doc.pipe(res);
+    
+    // Header
+    doc.fontSize(22).fillColor('#FF6B35').text('📊 Monthly Emission Report', { align: 'center' });
+    doc.moveDown(0.5);
+    doc.fontSize(16).fillColor('#000').text(startDate.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }), { align: 'center' });
+    doc.moveDown();
+    doc.fontSize(11).text(`Factory: ${factory.factoryName}`, { align: 'center' });
+    doc.text(`Location: ${factory.location.city}, ${factory.location.state}`, { align: 'center' });
+    doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, { align: 'center' });
+    doc.moveDown(2);
+    
+    // Monthly Statistics
+    const totalEmissions = records.reduce((sum, r) => sum + r.emissions.total, 0);
+    const avgDaily = records.length > 0 ? totalEmissions / records.length : 0;
+    const peakDay = records.length > 0 ? Math.max(...records.map(r => r.emissions.total)) : 0;
+    const peakRecord = records.find(r => r.emissions.total === peakDay);
+    
+    const totalCoal = records.reduce((sum, r) => sum + r.emissions.coal, 0);
+    const totalElec = records.reduce((sum, r) => sum + r.emissions.electricity, 0);
+    const totalDiesel = records.reduce((sum, r) => sum + r.emissions.diesel, 0);
+    
+    doc.fontSize(14).fillColor('#FF6B35').text('📈 Monthly Summary', { underline: true });
+    doc.moveDown(0.5);
+    doc.fontSize(10).fillColor('#000');
+    doc.text(`Total Operating Days: ${records.length}`);
+    doc.text(`Total CO₂ Emissions: ${(totalEmissions / 1000).toFixed(2)} tonnes (${totalEmissions.toFixed(0)} kg)`);
+    doc.text(`Average Daily Emission: ${avgDaily.toFixed(2)} kg CO₂`);
+    doc.text(`Peak Day: ${peakDay.toFixed(0)} kg CO₂ ${peakRecord ? '(' + peakRecord.date.toLocaleDateString('en-IN') + ')' : ''}`);
+    doc.moveDown();
+    
+    // Emission Breakdown
+    doc.fontSize(14).fillColor('#FF6B35').text('⚡ Emission Sources', { underline: true });
+    doc.moveDown(0.5);
+    doc.fontSize(10).fillColor('#000');
+    doc.text(`Coal: ${(totalCoal / 1000).toFixed(2)} tonnes (${((totalCoal / totalEmissions) * 100).toFixed(1)}%)`);
+    doc.text(`Electricity: ${(totalElec / 1000).toFixed(2)} tonnes (${((totalElec / totalEmissions) * 100).toFixed(1)}%)`);
+    doc.text(`Diesel: ${(totalDiesel / 1000).toFixed(2)} tonnes (${((totalDiesel / totalEmissions) * 100).toFixed(1)}%)`);
+    doc.moveDown();
+    
+    // Compliance Summary
+    const compliantDays = records.filter(r => r.compliance.status === 'safe').length;
+    const warningDays = records.filter(r => r.compliance.status === 'warning').length;
+    const criticalDays = records.filter(r => r.compliance.status === 'critical').length;
+    
+    doc.fontSize(14).fillColor('#FF6B35').text('⚖️ Compliance Status', { underline: true });
+    doc.moveDown(0.5);
+    doc.fontSize(10).fillColor('#00AA00').text(`✅ Compliant Days: ${compliantDays} (${(compliantDays / records.length * 100).toFixed(1)}%)`);
+    doc.fillColor('#FFA500').text(`⚠️  Warning Days: ${warningDays} (${(warningDays / records.length * 100).toFixed(1)}%)`);
+    doc.fillColor('#FF0000').text(`🚨 Critical Days: ${criticalDays} (${(criticalDays / records.length * 100).toFixed(1)}%)`);
+    doc.fillColor('#000');
+    doc.moveDown(2);
+    
+    // Daily Records Table
+    doc.fontSize(14).fillColor('#FF6B35').text('📅 Daily Emission Log', { underline: true });
+    doc.moveDown();
+    doc.fontSize(8).fillColor('#000');
+    
+    const tableHeaders = ['Date', 'Total (kg)', 'Coal', 'Electricity', 'Diesel', 'Status'];
+    const colWidths = [80, 70, 60, 75, 60, 60];
+    let xPos = 50;
+    
+    tableHeaders.forEach((header, i) => {
+      doc.text(header, xPos, doc.y, { width: colWidths[i], continued: i < tableHeaders.length - 1 });
+      xPos += colWidths[i];
+    });
+    doc.moveDown();
+    
+    let rowY = doc.y;
+    records.forEach((record, i) => {
+      doc.text(record.date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }), 50, rowY);
+      doc.text(record.emissions.total.toFixed(0), 130, rowY);
+      doc.text(record.emissions.coal.toFixed(0), 200, rowY);
+      doc.text(record.emissions.electricity.toFixed(0), 260, rowY);
+      doc.text(record.emissions.diesel.toFixed(0), 335, rowY);
+      doc.text(record.compliance.status.toUpperCase(), 395, rowY);
+      rowY += 12;
+      
+      if (rowY > 700) {
+        doc.addPage();
+        rowY = 50;
+      }
+    });
+    
+    // Footer
+    doc.fontSize(8).fillColor('#666').text(
+      `CarbonLens © ${new Date().getFullYear()} | MoEFCC/BEE/CEA Emission Factors Applied | Page ${doc.bufferedPageRange().count}`,
+      50, doc.page.height - 50,
+      { align: 'center', width: doc.page.width - 100 }
+    );
+    
+    doc.end();
+    
+    await AuditTrail.log({
+      factoryId,
+      action: 'monthly_report_generated',
+      details: { year: targetYear, month: targetMonth, recordCount: records.length },
+      status: 'success'
+    });
+    
+  } catch (error) {
+    console.error('Error generating monthly report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Generate Yearly Summary Report (PDF)
+router.get('/yearly/:factoryId', async (req, res) => {
+  try {
+    const { factoryId } = req.params;
+    const { year } = req.query;
+    
+    let factory = await Factory.findOne({ factoryId });
+    if (!factory) {
+      factory = {
+        factoryName: 'PSG Steel Plant',
+        location: { city: 'Chennai', state: 'Tamil Nadu' }
+      };
+    }
+    
+    const targetYear = parseInt(year) || new Date().getFullYear();
+    const startDate = new Date(targetYear, 0, 1);
+    const endDate = new Date(targetYear, 11, 31, 23, 59, 59);
+    
+    const records = await EmissionRecord.find({
+      factoryId,
+      date: { $gte: startDate, $lte: endDate }
+    }).sort({ date: 1 });
+    
+    // Aggregate by month
+    const monthlyData = Array(12).fill(null).map((_, i) => ({
+      month: i + 1,
+      monthName: new Date(targetYear, i).toLocaleDateString('en-IN', { month: 'short' }),
+      total: 0,
+      coal: 0,
+      electricity: 0,
+      diesel: 0,
+      days: 0,
+      compliant: 0,
+      warning: 0,
+      critical: 0
+    }));
+    
+    records.forEach(record => {
+      const month = record.date.getMonth();
+      monthlyData[month].total += record.emissions.total;
+      monthlyData[month].coal += record.emissions.coal;
+      monthlyData[month].electricity += record.emissions.electricity;
+      monthlyData[month].diesel += record.emissions.diesel;
+      monthlyData[month].days += 1;
+      
+      if (record.compliance.status === 'safe') monthlyData[month].compliant += 1;
+      else if (record.compliance.status === 'warning') monthlyData[month].warning += 1;
+      else if (record.compliance.status === 'critical') monthlyData[month].critical += 1;
+    });
+    
+    const doc = new PDFDocument({ margin: 50, size: 'A4' });
+    
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename=yearly-report-${factoryId}-${targetYear}.pdf`);
+    
+    doc.pipe(res);
+    
+    // Header
+    doc.fontSize(24).fillColor('#FF6B35').text('📊 Annual Emission Report', { align: 'center' });
+    doc.moveDown(0.5);
+    doc.fontSize(18).fillColor('#000').text(`${targetYear}`, { align: 'center' });
+    doc.moveDown();
+    doc.fontSize(12).text(`Factory: ${factory.factoryName}`, { align: 'center' });
+    doc.text(`Location: ${factory.location.city}, ${factory.location.state}`, { align: 'center' });
+    doc.text(`Report Generated: ${new Date().toLocaleString('en-IN')}`, { align: 'center' });
+    doc.moveDown(2);
+    
+    // Annual Summary
+    const totalEmissions = records.reduce((sum, r) => sum + r.emissions.total, 0);
+    const avgDaily = records.length > 0 ? totalEmissions / records.length : 0;
+    const totalCompliant = records.filter(r => r.compliance.status === 'safe').length;
+    const totalWarning = records.filter(r => r.compliance.status === 'warning').length;
+    const totalCritical = records.filter(r => r.compliance.status === 'critical').length;
+    
+    doc.fontSize(16).fillColor('#FF6B35').text('📈 Annual Performance', { underline: true });
+    doc.moveDown(0.5);
+    doc.fontSize(11).fillColor('#000');
+    doc.text(`Total Operating Days: ${records.length} days`);
+    doc.text(`Total CO₂ Emissions: ${(totalEmissions / 1000).toFixed(2)} tonnes`);
+    doc.text(`Average Daily: ${avgDaily.toFixed(2)} kg CO₂`);
+    doc.text(`Monthly Average: ${(totalEmissions / 12 / 1000).toFixed(2)} tonnes`);
+    doc.moveDown();
+    doc.fillColor('#00AA00').text(`✅ Compliant Days: ${totalCompliant} (${(totalCompliant / records.length * 100).toFixed(1)}%)`);
+    doc.fillColor('#FFA500').text(`⚠️  Warning Days: ${totalWarning} (${(totalWarning / records.length * 100).toFixed(1)}%)`);
+    doc.fillColor('#FF0000').text(`🚨 Critical Days: ${totalCritical} (${(totalCritical / records.length * 100).toFixed(1)}%)`);
+    doc.fillColor('#000');
+    doc.moveDown(2);
+    
+    // Monthly Breakdown Table
+    doc.fontSize(14).fillColor('#FF6B35').text('📅 Monthly Breakdown', { underline: true });
+    doc.moveDown();
+    doc.fontSize(8).fillColor('#000');
+    
+    const headers = ['Month', 'Days', 'Total (tonnes)', 'Avg/Day', 'Compliant', 'Warning', 'Critical'];
+    const widths = [60, 40, 80, 60, 60, 55, 55];
+    let x = 50;
+    
+    headers.forEach((header, i) => {
+      doc.text(header, x, doc.y, { width: widths[i], continued: i < headers.length - 1 });
+      x += widths[i];
+    });
+    doc.moveDown();
+    
+    let y = doc.y;
+    monthlyData.forEach(m => {
+      doc.text(m.monthName, 50, y);
+      doc.text(m.days.toString(), 110, y);
+      doc.text((m.total / 1000).toFixed(2), 150, y);
+      doc.text(m.days > 0 ? (m.total / m.days).toFixed(0) : '0', 230, y);
+      doc.text(m.compliant.toString(), 290, y);
+      doc.text(m.warning.toString(), 350, y);
+      doc.text(m.critical.toString(), 405, y);
+      y += 15;
+      
+      if (y > 700) {
+        doc.addPage();
+        y = 50;
+      }
+    });
+    
+    doc.moveDown(2);
+    
+    // Source Breakdown
+    doc.fontSize(14).fillColor('#FF6B35').text('⚡ Emission Sources (Annual)', { underline: true });
+    doc.moveDown(0.5);
+    doc.fontSize(10).fillColor('#000');
+    
+    const totalCoal = records.reduce((sum, r) => sum + r.emissions.coal, 0);
+    const totalElec = records.reduce((sum, r) => sum + r.emissions.electricity, 0);
+    const totalDiesel = records.reduce((sum, r) => sum + r.emissions.diesel, 0);
+    
+    doc.text(`🔥 Coal: ${(totalCoal / 1000).toFixed(2)} tonnes (${((totalCoal / totalEmissions) * 100).toFixed(1)}%)`);
+    doc.text(`⚡ Electricity: ${(totalElec / 1000).toFixed(2)} tonnes (${((totalElec / totalEmissions) * 100).toFixed(1)}%)`);
+    doc.text(`🛢️  Diesel: ${(totalDiesel / 1000).toFixed(2)} tonnes (${((totalDiesel / totalEmissions) * 100).toFixed(1)}%)`);
+    
+    // Footer
+    doc.fontSize(8).fillColor('#666').text(
+      `CarbonLens © ${new Date().getFullYear()} | Annual Emission Report | MoEFCC/BEE Compliant`,
+      50, doc.page.height - 50,
+      { align: 'center', width: doc.page.width - 100 }
+    );
+    
+    doc.end();
+    
+    await AuditTrail.log({
+      factoryId,
+      action: 'yearly_report_generated',
+      details: { year: targetYear, recordCount: records.length },
+      status: 'success'
+    });
+    
+  } catch (error) {
+    console.error('Error generating yearly report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Generate Audit Trail Report (PDF)
+router.get('/audit/:factoryId', async (req, res) => {
+  try {
+    const { factoryId } = req.params;
+    const { startDate, endDate, limit = 500 } = req.query;
+    
+    let factory = await Factory.findOne({ factoryId });
+    if (!factory) {
+      factory = {
+        factoryName: 'PSG Steel Plant',
+        location: { city: 'Chennai', state: 'Tamil Nadu' }
+      };
+    }
+    
+    let query = { factoryId };
+    if (startDate || endDate) {
+      query.timestamp = {};
+      if (startDate) query.timestamp.$gte = new Date(startDate);
+      if (endDate) query.timestamp.$lte = new Date(endDate);
+    }
+    
+    const trails = await AuditTrail.find(query)
+      .sort({ timestamp: -1 })
+      .limit(parseInt(limit));
+    
+    const doc = new PDFDocument({ margin: 50 });
+    
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename=audit-trail-${factoryId}-${Date.now()}.pdf`);
+    
+    doc.pipe(res);
+    
+    // Header
+    doc.fontSize(22).fillColor('#4A90E2').text('🔍 Audit Trail Report', { align: 'center' });
+    doc.moveDown(0.5);
+    doc.fontSize(12).fillColor('#000').text(`Factory: ${factory.factoryName}`, { align: 'center' });
+    doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, { align: 'center' });
+    if (startDate || endDate) {
+      doc.text(`Period: ${startDate ? new Date(startDate).toLocaleDateString('en-IN') : 'All'} to ${endDate ? new Date(endDate).toLocaleDateString('en-IN') : 'Now'}`, { align: 'center' });
+    }
+    doc.moveDown(2);
+    
+    // Summary
+    const actionCounts = trails.reduce((acc, t) => {
+      acc[t.action] = (acc[t.action] || 0) + 1;
+      return acc;
+    }, {});
+    
+    doc.fontSize(14).fillColor('#4A90E2').text('📊 Activity Summary', { underline: true });
+    doc.moveDown(0.5);
+    doc.fontSize(10).fillColor('#000');
+    doc.text(`Total Activities Logged: ${trails.length}`);
+    doc.moveDown(0.5);
+    Object.entries(actionCounts).forEach(([action, count]) => {
+      doc.text(`${action}: ${count} times`);
+    });
+    doc.moveDown(2);
+    
+    // Audit Log Table
+    doc.fontSize(14).fillColor('#4A90E2').text('📋 Activity Log', { underline: true });
+    doc.moveDown();
+    doc.fontSize(7).fillColor('#000');
+    
+    const headers = ['Timestamp', 'Action', 'User', 'Status', 'Details'];
+    const widths = [95, 110, 80, 50, 130];
+    let x = 50;
+    
+    headers.forEach((header, i) => {
+      doc.text(header, x, doc.y, { width: widths[i], continued: i < headers.length - 1 });
+      x += widths[i];
+    });
+    doc.moveDown();
+    
+    let y = doc.y;
+    trails.forEach((trail, i) => {
+      if (y > 720) {
+        doc.addPage();
+        y = 50;
+      }
+      
+      doc.text(trail.timestamp.toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }), 50, y, { width: 95 });
+      doc.text(trail.action, 145, y, { width: 110 });
+      doc.text(trail.userId || 'System', 255, y, { width: 80 });
+      
+      const statusColor = trail.status === 'success' ? '#00AA00' : trail.status === 'error' ? '#FF0000' : '#FFA500';
+      doc.fillColor(statusColor).text(trail.status, 335, y, { width: 50 });
+      doc.fillColor('#000');
+      
+      const detailsText = JSON.stringify(trail.details).substring(0, 60);
+      doc.text(detailsText, 385, y, { width: 130 });
+      
+      y += 12;
+    });
+    
+    // Footer
+    doc.fontSize(8).fillColor('#666').text(
+      `CarbonLens Audit Trail | Secure & Tamper-Proof Logging | Page ${doc.bufferedPageRange().count}`,
+      50, doc.page.height - 50,
+      { align: 'center', width: doc.page.width - 100 }
+    );
+    
+    doc.end();
+    
+    await AuditTrail.log({
+      factoryId,
+      action: 'audit_report_generated',
+      details: { trailCount: trails.length, dateRange: { startDate, endDate } },
+      status: 'success'
+    });
+    
+  } catch (error) {
+    console.error('Error generating audit report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+export default router;
